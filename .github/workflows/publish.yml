@@ -1,7 +1,7 @@
 # On every push to main: the full suite, then push the exact tested image to GHCR as
 # latest, YYYYMMDD and sha-<short>. Nothing is pushed unless every check is green.
 # Note: merges done by GITHUB_TOKEN (Dependabot auto-merge) do not trigger this workflow;
-# the weekly rebuild publishes those within 7 days.
+# publish-after-dependabot.yml starts this workflow for them (weekly rebuild as backup).
 name: publish
 
 on:

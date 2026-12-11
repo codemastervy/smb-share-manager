@@ -1,0 +1,24 @@
+# Dependabot PRs are merged with GITHUB_TOKEN (auto-merge), which does not fire the
+# push-triggered publish workflow. Start it as soon as such a PR is merged, so the
+# update reaches GHCR straight away instead of waiting for the weekly rebuild.
+# pull_request_target: runs the workflow from main and never checks out PR code.
+name: publish-after-dependabot
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.event.pull_request.merged == true && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run publish.yml --ref main
