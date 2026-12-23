@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { TopBar } from '../App'
 import { api, Entry, Listing, uploadFile, Volume } from '../lib/api'
 import { bytes, fileDate, iconFor } from '../lib/format'
+import { fromDrop, fromInput, makeFolders, Pending } from '../lib/upload'
 import { ContextMenu, MenuItem, useLongPress } from '../components/ContextMenu'
 import { Modal } from '../components/Modal'
 import { ShareDialog } from '../components/ShareDialog'
@@ -11,6 +12,10 @@ import { useToast } from '../components/Toast'
 
 type SortKey = 'name' | 'size' | 'modified' | 'type'
 type ViewMode = 'list' | 'grid'
+
+function decodePath(raw: string): string {
+  try { return decodeURIComponent(raw).replace(/\/+$/, '') } catch { return '' }
+}
 
 interface Upload { id: number; name: string; progress: number; error?: string }
 
@@ -20,7 +25,7 @@ export function Files({ onMenu }: { onMenu: () => void }) {
 
   // The browsed path lives in the URL, so a deep link and the browser's back
   // button both work the way people expect.
-  const path = decodeURIComponent(location.pathname.replace(/^\/files/, '')) || ''
+  const path = decodePath(location.pathname.replace(/^\/files/, ''))
 
   const [volumes, setVolumes] = useState<Volume[]>([])
   const [listing, setListing] = useState<Listing | null>(null)
@@ -47,7 +52,15 @@ export function Files({ onMenu }: { onMenu: () => void }) {
   const [clipboard, setClipboard] = useState<{ mode: 'copy' | 'cut'; paths: string[] } | null>(null)
   const [uploads, setUploads] = useState<Upload[]>([])
 
+  const [busy, setBusy] = useState<string | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [details, setDetails] = useState<Entry | null>(null)
+
   const fileInput = useRef<HTMLInputElement>(null)
+  const folderInput = useRef<HTMLInputElement>(null)
+  // Only the newest list or search may fill the page: a slow answer for the folder just left
+  // must not replace the one now open.
+  const latest = useRef(0)
   const toast = useToast()
 
   useEffect(() => { localStorage.setItem('ssm-view', view) }, [view])
@@ -59,14 +72,18 @@ export function Files({ onMenu }: { onMenu: () => void }) {
   }, [])
 
   const load = useCallback(async () => {
-    if (!path) { setListing(null); return }
-    setLoading(true); setError(null)
+    const mine = ++latest.current
+    setError(null)
+    if (!path) { setListing(null); setLoading(false); return }
+    setLoading(true)
     try {
-      setListing(await api.list(path, showHidden))
+      const result = await api.list(path, showHidden)
+      if (mine === latest.current) setListing(result)
     } catch (e) {
+      if (mine !== latest.current) return
       setError(e instanceof Error ? e.message : 'Could not open this folder')
       setListing(null)
-    } finally { setLoading(false) }
+    } finally { if (mine === latest.current) setLoading(false) }
   }, [path, showHidden])
 
   useEffect(() => { loadVolumes() }, [loadVolumes])
@@ -76,16 +93,21 @@ export function Files({ onMenu }: { onMenu: () => void }) {
   useEffect(() => {
     if (!query.trim() || !path) { if (searching) { setSearching(false); void load() } return }
     const handle = window.setTimeout(async () => {
-      setSearching(true); setLoading(true)
-      try { setListing(await api.search(path, query, showHidden)) }
-      catch (e) { setError(e instanceof Error ? e.message : 'Search failed') }
-      finally { setLoading(false) }
+      const mine = ++latest.current
+      setSearching(true); setLoading(true); setError(null)
+      try {
+        const result = await api.search(path, query, showHidden)
+        if (mine === latest.current) setListing(result)
+      } catch (e) {
+        if (mine === latest.current) setError(e instanceof Error ? e.message : 'Search failed')
+      } finally { if (mine === latest.current) setLoading(false) }
     }, 320)
     return () => window.clearTimeout(handle)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, path, showHidden])
 
-  const go = (to: string) => navigate(`/files${to}`)
+  // Encoded, so a folder called "a#b" or "50% off" opens like any other.
+  const go = (to: string) => navigate(`/files${to.split('/').map(encodeURIComponent).join('/')}`)
 
   const entries = useMemo(() => {
     const list = [...(listing?.entries ?? [])]
@@ -127,6 +149,7 @@ export function Files({ onMenu }: { onMenu: () => void }) {
   // ------------------------------------------------------------ operations
 
   async function doDelete(paths: string[]) {
+    setBusy(`Deleting ${paths.length} item(s)…`)
     try {
       const result = await api.remove(paths)
       if (result.failed.length) {
@@ -136,11 +159,13 @@ export function Files({ onMenu }: { onMenu: () => void }) {
       setSelected(new Set()); void load(); loadVolumes()
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Delete failed', 'error')
-    }
+    } finally { setBusy(null) }
   }
 
   async function paste() {
-    if (!clipboard || !path) return
+    if (!clipboard || !path || busy) return
+    // Big folders take a while; without this the page looked as if nothing had happened.
+    setBusy(`${clipboard.mode === 'copy' ? 'Copying' : 'Moving'} ${clipboard.paths.length} item(s)…`)
     try {
       const result = clipboard.mode === 'copy'
         ? await api.copy(clipboard.paths, path)
@@ -152,16 +177,20 @@ export function Files({ onMenu }: { onMenu: () => void }) {
       void load()
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Paste failed', 'error')
-    }
+    } finally { setBusy(null) }
   }
 
-  async function handleFiles(files: FileList | null) {
-    if (!files || !path) return
-    for (const file of Array.from(files)) {
+  async function handleFiles(items: Pending[]) {
+    if (!items.length || !path) return
+    try { await makeFolders(path, items, api.mkdir) } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not create the folders', 'error')
+      return
+    }
+    for (const { file, folder } of items) {
       const id = Date.now() + Math.random()
       setUploads((u) => [...u, { id, name: file.name, progress: 0 }])
       try {
-        await uploadFile(path, file, (fraction) => {
+        await uploadFile(folder ? `${path}/${folder}` : path, file, (fraction) => {
           setUploads((u) => u.map((x) => x.id === id ? { ...x, progress: fraction } : x))
         })
         setUploads((u) => u.filter((x) => x.id !== id))
@@ -185,6 +214,7 @@ export function Files({ onMenu }: { onMenu: () => void }) {
       return [
         { label: 'New folder', icon: 'folder-plus', onSelect: () => setNewFolder(true) },
         { label: 'Upload files', icon: 'upload', onSelect: () => fileInput.current?.click() },
+        { label: 'Upload a folder', icon: 'folder', onSelect: () => folderInput.current?.click() },
         {
           label: clipboard ? `Paste ${clipboard.paths.length} item(s)` : 'Paste',
           icon: 'clipboard', disabled: !clipboard, separatorBefore: true,
@@ -207,6 +237,13 @@ export function Files({ onMenu }: { onMenu: () => void }) {
           onSelect: () => setSharing({ path: entry.path, name: entry.name }),
         })
       items.push({ label: 'Open', icon: 'folder-open', onSelect: () => open(entry) })
+      items.push({ label: 'Folder size', icon: 'search', onSelect: () => setDetails(entry) })
+    }
+    if (entry.is_dir || targets.length > 1) {
+      items.push({
+        label: `Download${targets.length > 1 ? ` (${targets.length})` : ''} as .zip`, icon: 'download',
+        onSelect: () => { window.location.href = api.archiveUrl(targets) },
+      })
     } else {
       items.push({ label: 'Download', icon: 'download', onSelect: () => { window.location.href = api.downloadUrl(entry.path) } })
     }
@@ -235,7 +272,14 @@ export function Files({ onMenu }: { onMenu: () => void }) {
         </div>
       </TopBar>
 
-      <div className="content"
+      <div className={`content ${dragging ? 'dropping' : ''}`}
+           onDragOver={(e) => { if (path && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true) } }}
+           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false) }}
+           onDrop={(e) => {
+             if (!path) return
+             e.preventDefault(); setDragging(false)
+             void fromDrop(e.dataTransfer).then(handleFiles)
+           }}
            onContextMenu={(e) => {
              if ((e.target as HTMLElement).closest('.file-row, .file-tile')) return
              e.preventDefault()
@@ -326,8 +370,12 @@ export function Files({ onMenu }: { onMenu: () => void }) {
               <button className="btn sm" onClick={() => setNewFolder(true)}>New folder</button>
               <button className="btn sm primary" onClick={() => fileInput.current?.click()}>Upload</button>
               <input ref={fileInput} type="file" multiple hidden
-                     onChange={(e) => { void handleFiles(e.target.files); e.target.value = '' }} />
+                     onChange={(e) => { void handleFiles(fromInput(e.target.files ?? [])); e.target.value = '' }} />
+              <input ref={folderInput} type="file" multiple hidden {...{ webkitdirectory: '' }}
+                     onChange={(e) => { void handleFiles(fromInput(e.target.files ?? [])); e.target.value = '' }} />
             </div>
+
+            {busy && <div className="notice" role="status"><span className="spin" /> {busy}</div>}
 
             {uploads.length > 0 && (
               <div className="card" style={{ marginBottom: 14 }}>
@@ -339,7 +387,8 @@ export function Files({ onMenu }: { onMenu: () => void }) {
                         <span className="truncate" style={{ fontSize: 13 }}>{u.name}</span>
                         <span className="spacer" />
                         <span className="metric-sub">
-                          {u.error ? <span style={{ color: 'var(--danger)' }}>{u.error}</span>
+                          {u.error ? <span style={{ color: 'var(--danger)' }}>{u.error}{' '}
+                            <button className="btn sm ghost" onClick={() => setUploads((x) => x.filter((y) => y.id !== u.id))}>Dismiss</button></span>
                             : `${Math.round(u.progress * 100)}%`}
                         </span>
                       </div>
@@ -359,6 +408,7 @@ export function Files({ onMenu }: { onMenu: () => void }) {
                 <button className="btn sm" onClick={() => { setClipboard({ mode: 'copy', paths: [...selected] }); toast('Ready to paste') }}>Copy</button>
                 <button className="btn sm" onClick={() => { setClipboard({ mode: 'cut', paths: [...selected] }); toast('Ready to move') }}>Cut</button>
                 {clipboard && <button className="btn sm" onClick={() => void paste()}>Paste here</button>}
+                <button className="btn sm" onClick={() => { window.location.href = api.archiveUrl([...selected]) }}>Download .zip</button>
                 <button className="btn sm danger" onClick={() => setConfirmDelete([...selected])}>Delete</button>
                 <button className="btn sm ghost" onClick={() => setSelected(new Set())}>Clear</button>
               </div>
@@ -374,7 +424,7 @@ export function Files({ onMenu }: { onMenu: () => void }) {
             ) : entries.length === 0 ? (
               <div className="empty">
                 <span className="glyph">{searching ? <Icon name="search" size={30} /> : <Icon name="folder-open" size={30} />}</span>
-                {searching ? 'Nothing matched that search.' : 'This folder is empty.'}
+                {searching ? 'Nothing matched that search.' : 'This folder is empty. Drop files or folders here, or use Upload.'}
               </div>
             ) : view === 'list' ? (
               <div className="file-list">
@@ -418,6 +468,8 @@ export function Files({ onMenu }: { onMenu: () => void }) {
                       setNewFolder(false)
                     }} />
       )}
+
+      {details && <FolderSize entry={details} onClose={() => setDetails(null)} />}
 
       {renaming && (
         <NamePrompt title="Rename" label="New name" initial={renaming.name}
@@ -499,6 +551,29 @@ function FileTile({ entry, selected, onOpen, onSelect, onMenu }: {
       <div className="label">{entry.name}</div>
       {entry.share && <div className="badge accent" style={{ marginTop: 6 }}><Icon name="link" size={12} /></div>}
     </div>
+  )
+}
+
+function FolderSize({ entry, onClose }: { entry: Entry; onClose: () => void }) {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof api.usage>> | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    let current = true
+    api.usage(entry.path).then((r) => { if (current) setResult(r) })
+      .catch((e) => { if (current) setError(e instanceof Error ? e.message : 'Could not add it up') })
+    return () => { current = false }
+  }, [entry.path])
+  return (
+    <Modal title={entry.name} onClose={onClose}
+           actions={<button className="btn primary" onClick={onClose}>Close</button>}>
+      {error ? <div className="notice danger">{error}</div> : !result ? <p><span className="spin" /> Adding it up…</p> : (
+        <p>
+          <strong>{result.partial ? 'More than ' : ''}{bytes(result.size)}</strong><br />
+          {result.files.toLocaleString()} files in {(result.folders + 1).toLocaleString()} folder{result.folders ? 's' : ''}
+          {result.partial && <><br /><span className="hint">Stopped after 10 seconds; the folder is very big.</span></>}
+        </p>
+      )}
+    </Modal>
   )
 }
 

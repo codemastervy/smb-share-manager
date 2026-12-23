@@ -25,8 +25,10 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from typing import Any
 
 import anyio.to_thread
 
@@ -99,6 +101,43 @@ def rename_noreplace(src_dir: int, src: str, dst_dir: int, dst: str) -> None:
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
+def _fold(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _same_folder(a: str, b: str) -> bool:
+    """Whether two spellings are one folder. Both stay open while they are compared: exFAT
+    makes inode numbers up, and they only hold still while the folder is in use."""
+    try:
+        fa = os.open(a, _DIR_FLAGS)
+    except OSError:
+        return not os.path.lexists(a) or os.path.isdir(a)  # can't look: assume the same
+    try:
+        try:
+            fb = os.open(b, _DIR_FLAGS)
+        except OSError:
+            return os.path.isdir(b)
+        try:
+            return os.path.samestat(os.fstat(fa), os.fstat(fb))
+        finally:
+            os.close(fb)
+    finally:
+        os.close(fa)
+
+
+def covers(folder: str, path: str) -> bool:
+    """True when path is folder itself or something inside it, also when it is spelled
+    differently on a filesystem that ignores case (exFAT, NTFS)."""
+    if path == folder or path.startswith(folder.rstrip("/") + "/"):
+        return True
+    want = folder.rstrip("/").split("/")
+    have = path.split("/")
+    if len(have) < len(want):
+        return False
+    head = "/".join(have[: len(want)])
+    return _fold(head) == _fold(folder.rstrip("/")) and _same_folder(folder, head)
+
+
 def _copy_fd(src_fd: int, dst_fd: int) -> None:
     while True:
         chunk = os.read(src_fd, 1024 * 1024)
@@ -110,7 +149,12 @@ def _copy_fd(src_fd: int, dst_fd: int) -> None:
             view = view[n:]
 
 
-def _copy_file(src_dir: int, name: str, dst_dir: int, dst_name: str) -> None:
+# What was copied, so a move removes exactly that: a file's size and time, or a folder's
+# entries by name.
+Copied = tuple[int, int] | dict[str, Any]
+
+
+def _copy_file(src_dir: int, name: str, dst_dir: int, dst_name: str) -> Copied:
     """Copy one regular file (never a link) to a new file that must not exist yet."""
     src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=src_dir)
     try:
@@ -130,13 +174,16 @@ def _copy_file(src_dir: int, name: str, dst_dir: int, dst_name: str) -> None:
             os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
         finally:
             os.close(dst)
+        return st.st_size, st.st_mtime_ns
     finally:
         os.close(src)
 
 
-def _copy_tree(src_dir: int, dst_dir: int) -> None:
+def _copy_tree(src_dir: int, dst_dir: int, complete: bool = False) -> dict[str, Any]:
     """Copy the contents of one open folder into another. Symlinks and special files
-    are skipped, never followed."""
+    are never followed: they are skipped, or with ``complete`` (a move, which deletes the
+    source afterwards) refuse the whole copy. Returns what was copied."""
+    copied: dict[str, Any] = {}
     with os.scandir(src_dir) as it:
         entries = list(it)
     for de in entries:
@@ -147,13 +194,57 @@ def _copy_tree(src_dir: int, dst_dir: int) -> None:
             try:
                 d = os.open(de.name, _DIR_FLAGS, dir_fd=dst_dir)
                 try:
-                    _copy_tree(s, d)
+                    copied[de.name] = _copy_tree(s, d, complete)
                 finally:
                     os.close(d)
             finally:
                 os.close(s)
         elif stat.S_ISREG(st.st_mode):
-            _copy_file(src_dir, de.name, dst_dir, de.name)
+            copied[de.name] = _copy_file(src_dir, de.name, dst_dir, de.name)
+        elif complete:
+            raise FileOpError(
+                f"{de.name}: symbolic links and special files can't be moved to another drive; "
+                "nothing was moved"
+            )
+    return copied
+
+
+def remove_copied(dfd: int, name: str, copied: Copied) -> bool:
+    """Second half of a move to another drive: delete what was copied and nothing else.
+    Files that were added or changed meanwhile (by an SMB user, say) stay. Returns True
+    if everything is gone."""
+    try:
+        st = os.lstat(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return True
+    if not isinstance(copied, dict):
+        if not stat.S_ISREG(st.st_mode) or (st.st_size, st.st_mtime_ns) != copied:
+            return False
+        os.unlink(name, dir_fd=dfd)
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    fd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
+    try:
+        gone = [remove_copied(fd, n, c) for n, c in copied.items()]
+    finally:
+        os.close(fd)
+    if not all(gone):
+        return False
+    try:
+        os.rmdir(name, dir_fd=dfd)
+    except OSError as e:
+        if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return False
+        raise
+    return True
+
+
+def _is_link(name: str, dfd: int) -> bool:
+    try:
+        return stat.S_ISLNK(os.lstat(name, dir_fd=dfd).st_mode)
+    except OSError:
+        return True
 
 
 def _suffixed(name: str, n: int) -> str:
@@ -262,6 +353,18 @@ class FileOps:
         out.sort(key=lambda e: (e.kind != "dir", e.name.lower()))
         return out
 
+    def stat(self, path: str) -> Entry:
+        """One file or folder, without following a link."""
+        root, parts = self.split(path)
+        fd = self._open_dir(root, parts[:-1])
+        try:
+            st = os.lstat(parts[-1], dir_fd=fd) if parts else os.fstat(fd)
+        except FileNotFoundError as e:
+            raise FileOpError("not found") from e
+        finally:
+            os.close(fd)
+        return _entry(os.path.basename(path), st)
+
     def mkdir(self, parent: str, name: str) -> str:
         try:
             v.validate_filename(name)
@@ -313,7 +416,7 @@ class FileOps:
 
     def _check_not_protected(self, path: str, verb: str) -> None:
         for p in self._protected():
-            if p == path or p.startswith(path.rstrip("/") + "/"):
+            if covers(path, p):
                 raise FileOpError(
                     f"cannot {verb}: this folder is (or contains) a shared folder; "
                     "remove the share first"
@@ -345,7 +448,7 @@ class FileOps:
     # --- copy / move / search --------------------------------------------------------------
 
     def _check_not_into_itself(self, src: str, dest_dir: str) -> None:
-        if dest_dir == src or dest_dir.startswith(src.rstrip("/") + "/"):
+        if covers(src, dest_dir):
             raise FileOpError("a folder cannot be copied or moved into itself")
 
     def _place(self, dfd: int, tmp: str, name: str, suffix: bool) -> str:
@@ -358,8 +461,11 @@ class FileOps:
             return candidate
         raise FileOpError(f"{name} already exists in the destination")
 
-    def _copy_into(self, pfd: int, name: str, dfd: int, final: str, suffix: bool) -> str:
+    def _copy_into(
+        self, pfd: int, name: str, dfd: int, final: str, suffix: bool, complete: bool = False
+    ) -> tuple[str, Copied]:
         """Copy pfd/name into dfd as a temp entry, then rename it into place."""
+        copied: Copied
         st = os.lstat(name, dir_fd=pfd)
         if stat.S_ISLNK(st.st_mode):
             raise FileOpError(f"{name}: symbolic links are not copied")
@@ -371,18 +477,18 @@ class FileOps:
                 try:
                     d = os.open(tmp, _DIR_FLAGS, dir_fd=dfd)
                     try:
-                        _copy_tree(s, d)
+                        copied = _copy_tree(s, d, complete)
                     finally:
                         os.close(d)
                 finally:
                     os.close(s)
             elif stat.S_ISREG(st.st_mode):
-                _copy_file(pfd, name, dfd, tmp)
+                copied = _copy_file(pfd, name, dfd, tmp)
             else:
                 raise FileOpError(f"{name}: only regular files and folders can be copied")
             placed = self._place(dfd, tmp, final, suffix)
             tmp = ""
-            return placed
+            return placed, copied
         except OSError as e:
             raise FileOpError(f"copy failed: {e.strerror}") from e
         finally:
@@ -408,7 +514,7 @@ class FileOps:
         try:
             dfd = self.open_dir(dest_dir)
             try:
-                placed = self._copy_into(pfd, name, dfd, name, suffix=True)
+                placed, _ = self._copy_into(pfd, name, dfd, name, suffix=True)
             finally:
                 os.close(dfd)
         finally:
@@ -445,12 +551,18 @@ class FileOps:
                         raise FileOpError(f"{name} already exists in the destination")
                     except FileNotFoundError:
                         pass
-                    self._copy_into(pfd, name, dfd, name, suffix=False)
-                    st = os.lstat(name, dir_fd=pfd)
-                    if stat.S_ISDIR(st.st_mode):
-                        shutil.rmtree(name, dir_fd=pfd)
-                    else:
-                        os.unlink(name, dir_fd=pfd)
+                    _, copied = self._copy_into(pfd, name, dfd, name, suffix=False, complete=True)
+                    try:
+                        gone = remove_copied(pfd, name, copied)
+                    except OSError as e:
+                        raise FileOpError(
+                            f"{name} was copied, but the original can't be removed: {e.strerror}"
+                        ) from e
+                    if not gone:
+                        raise FileOpError(
+                            f"{name} was copied, but something in the original changed meanwhile; "
+                            "what changed was left where it was"
+                        )
             finally:
                 os.close(dfd)
         finally:
@@ -503,6 +615,30 @@ class FileOps:
         finally:
             os.close(fd)
         return results, truncated
+
+    def usage(
+        self, path: str, max_visited: int = 500_000, budget_s: float = 10.0
+    ) -> tuple[int, int, int, bool]:
+        """(bytes, files, folders, stopped early) of everything below a folder."""
+        fd = self.open_dir(path)
+        size = files = folders = 0
+        deadline = time.monotonic() + budget_s
+        try:
+            for _, dirs, names, rfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+                folders += sum(1 for d in dirs if not _is_link(d, rfd))
+                for n in names:
+                    try:
+                        st = os.lstat(n, dir_fd=rfd)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        files += 1
+                        size += st.st_size
+                if files + folders >= max_visited or time.monotonic() > deadline:
+                    return size, files, folders, True
+        finally:
+            os.close(fd)
+        return size, files, folders, False
 
     def open_download(self, path: str) -> tuple[int, int, str]:
         """Open a regular file for reading. Returns (fd, size, name); caller closes fd."""

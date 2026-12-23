@@ -171,6 +171,9 @@ def _to_share(name: str, p: dict[str, str], volumes: list[str]) -> ImportedShare
         all_users = "rw" if writable else "ro"
         if not guest:
             notes.append("was open to every user of the old server")
+        if not writable:
+            # read-only for everybody except the write list
+            members.update(dict.fromkeys(write, "rw"))
     if p.get("force user"):
         notes.append(f"'force user = {p['force user']}' is not carried over")
     share = ImportedShare(

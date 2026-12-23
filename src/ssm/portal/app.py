@@ -30,7 +30,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mutabl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import (
@@ -45,11 +45,12 @@ from pydantic import BaseModel, ConfigDict
 
 from ssm import audit
 from ssm import validators as v
+from ssm.archive import zip_stream
 from ssm.auth import peer_is_trusted
 from ssm.dav.acl import AclSnapshot, AclStore, DavShare
 from ssm.files import COPY_TEMP_PREFIX, FileOpError, FileOps
 from ssm.portal.settings import PortalSettings
-from ssm.web.security import DOWNLOAD_CSP, SecurityMiddleware
+from ssm.web.security import SecurityMiddleware, download_headers
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -301,7 +302,7 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
         }
 
     @app.get("/api/portal/me")
-    async def me(ctx: Ctx = Depends(identify)) -> Any:
+    def me(ctx: Ctx = Depends(identify)) -> Any:
         return {
             "user": ctx.user,
             "email": ctx.email,
@@ -313,7 +314,7 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
         }
 
     @app.get("/api/portal/list")
-    async def listing(path: str, ctx: Ctx = Depends(identify)) -> Any:
+    def listing(path: str, ctx: Ctx = Depends(identify)) -> Any:
         t = target(ctx, path, write=False)
         try:
             entries = t.ops.list_dir(t.real)
@@ -336,7 +337,7 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
         }
 
     @app.get("/api/portal/download")
-    async def download(path: str, ctx: Ctx = Depends(identify)) -> Response:
+    def download(path: str, ctx: Ctx = Depends(identify)) -> Response:
         t = target(ctx, path, write=False)
         try:
             fd, size, fname = t.ops.open_download(t.real)
@@ -353,19 +354,27 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
                 while chunk := f.read(1024 * 1024):
                     yield chunk
 
-        ascii_name = "".join(
-            c if (c.isascii() and c.isalnum()) or c in "._- " else "_" for c in fname
-        )
         return StreamingResponse(
             stream(),
             media_type="application/octet-stream",
-            headers={
-                "Content-Disposition": f'attachment; filename="{ascii_name}"; '
-                f"filename*=UTF-8''{quote(fname, safe='')}",
-                "Content-Length": str(size),
-                "Content-Security-Policy": DOWNLOAD_CSP,
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers={**download_headers(fname), "Content-Length": str(size)},
+        )
+
+    @app.get("/api/portal/archive")
+    def archive(path: str, ctx: Ctx = Depends(identify)) -> Response:
+        """A folder as one .zip."""
+        t = target(ctx, path, write=False)
+        try:
+            if t.ops.stat(t.real).kind != "dir":
+                raise _err(400, "Only a folder can be downloaded as a .zip.")
+        except FileOpError as e:
+            raise file_error(e) from e
+        audit.event("portal_archive", user=ctx.user, path=t.real)
+        name = t.share.name if t.real == t.share.path else os.path.basename(t.real)
+        return StreamingResponse(
+            zip_stream(t.ops, [t.real]),
+            media_type="application/octet-stream",
+            headers=download_headers(name + ".zip"),
         )
 
     @app.put("/api/portal/upload", status_code=201)
@@ -388,7 +397,7 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
         return {"name": final}
 
     @app.post("/api/portal/mkdir", status_code=201)
-    async def mkdir(body: NameBody, ctx: Ctx = Depends(changer)) -> Any:
+    def mkdir(body: NameBody, ctx: Ctx = Depends(changer)) -> Any:
         t = target(ctx, body.path, write=True)
         try:
             t.ops.mkdir(t.real, body.name)
@@ -398,7 +407,7 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
         return {"name": body.name}
 
     @app.post("/api/portal/rename")
-    async def rename(body: NameBody, ctx: Ctx = Depends(changer)) -> Any:
+    def rename(body: NameBody, ctx: Ctx = Depends(changer)) -> Any:
         t = target(ctx, body.path, write=True)
         try:
             new = t.ops.rename(t.real, body.name)
@@ -408,7 +417,7 @@ def create_portal_app(settings: PortalSettings, store: AclStore) -> FastAPI:
         return {"name": body.name}
 
     @app.post("/api/portal/delete")
-    async def delete(body: PathBody, ctx: Ctx = Depends(changer)) -> Any:
+    def delete(body: PathBody, ctx: Ctx = Depends(changer)) -> Any:
         t = target(ctx, body.path, write=True)
         try:
             t.ops.delete(t.real, recursive=True)

@@ -51,7 +51,18 @@ from wsgidav.xml_tools import etree
 from ssm import audit
 from ssm import validators as v
 from ssm.dav.acl import AclSnapshot, DavShare
-from ssm.files import _DIR_FLAGS, COPY_TEMP_PREFIX, _copy_file, _copy_tree, rename_noreplace
+from ssm.files import (
+    _DIR_FLAGS,
+    COPY_TEMP_PREFIX,
+    Copied,
+    FileOpError,
+    _copy_file,
+    _copy_tree,
+    _fold,
+    covers,
+    remove_copied,
+    rename_noreplace,
+)
 
 FORCE_CROSS_DEVICE = False  # tests flip this to exercise copy-then-delete moves
 MAX_LOCKS_PER_USER = 200
@@ -170,8 +181,7 @@ class _Node:
         """Share roots, and folders that are (or contain) any registry share."""
         if not self.rel:
             return True
-        prefix = self.real.rstrip("/") + "/"
-        return any(p == self.real or p.startswith(prefix) for p in self.ctx.snap.share_paths)
+        return any(covers(self.real, p) for p in self.ctx.snap.share_paths)
 
     def _parent_fd(self) -> tuple[int, str]:
         if not self.rel:
@@ -582,7 +592,7 @@ def transfer(src: Any, dest_path: str, *, is_move: bool, depth_infinity: bool) -
     if dname.startswith(TEMP_PREFIXES):
         raise DAVError(HTTP_FORBIDDEN)
     dreal = dshare.path.rstrip("/") + "/" + "/".join(drel)
-    if dreal == src.real or dreal.startswith(src.real.rstrip("/") + "/"):
+    if dreal == src.real or covers(src.real, os.path.dirname(dreal)):
         raise DAVError(HTTP_FORBIDDEN)
     overwrite = src.environ.get("HTTP_OVERWRITE", "F") == "T"
 
@@ -594,6 +604,8 @@ def transfer(src: Any, dest_path: str, *, is_move: bool, depth_infinity: bool) -
             raise DAVError(HTTP_CONFLICT) from e
         try:
             replaced = _transfer_fds(pfd, sname, dfd, dname, is_move, depth_infinity, overwrite)
+        except FileOpError as e:  # a link or device in a folder that would be deleted
+            raise DAVError(HTTP_FORBIDDEN) from e
         except OSError as e:
             raise _oserror(e) from e
         finally:
@@ -637,6 +649,17 @@ def _transfer_fds(
     if not is_dir and not stat.S_ISREG(sst.st_mode):
         raise DAVError(HTTP_FORBIDDEN)
     dst = _lstat(dname, dfd)
+    if (
+        dst is not None
+        and is_move
+        and os.path.samestat(sst, dst)
+        and sname != dname
+        and _fold(sname) == _fold(dname)
+        and os.path.samestat(os.fstat(pfd), os.fstat(dfd))
+    ):
+        # "photo" to "Photo" on exFAT: the destination that exists is the source itself.
+        os.rename(sname, dname, src_dir_fd=pfd, dst_dir_fd=dfd)
+        return False
     if dst is not None:
         if not overwrite:
             raise DAVError(HTTP_PRECONDITION_FAILED)
@@ -655,6 +678,7 @@ def _transfer_fds(
         return dst is not None
 
     tmp = f"{COPY_TEMP_PREFIX}{secrets.token_hex(8)}"
+    copied: Copied = {}
     try:
         if is_dir:
             os.mkdir(tmp, 0o775, dir_fd=dfd)
@@ -663,13 +687,13 @@ def _transfer_fds(
                 try:
                     d = os.open(tmp, _DIR_FLAGS, dir_fd=dfd)
                     try:
-                        _copy_tree(s, d)
+                        copied = _copy_tree(s, d, complete=is_move)
                     finally:
                         os.close(d)
                 finally:
                     os.close(s)
         else:
-            _copy_file(pfd, sname, dfd, tmp)
+            copied = _copy_file(pfd, sname, dfd, tmp)
         if dst is not None:
             now = _lstat(dname, dfd)
             if now is None or not stat.S_ISREG(now.st_mode):
@@ -685,11 +709,10 @@ def _transfer_fds(
         if tmp:
             with contextlib.suppress(OSError):
                 _remove_tree_or_file(tmp, dfd)
-    if is_move:
-        # The complete copy is in place; only now remove the source (if unchanged).
-        cur = _lstat(sname, pfd)
-        if cur is not None and os.path.samestat(cur, sst):
-            _remove_tree_or_file(sname, pfd)
+    # The complete copy is in place; only now remove what was copied. Anything added or
+    # changed meanwhile stays, and the client is told.
+    if is_move and not remove_copied(pfd, sname, copied):
+        raise DAVError(HTTP_CONFLICT)
     return dst is not None
 
 

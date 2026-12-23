@@ -37,6 +37,7 @@ export const portal = {
   rename: (path: string, name: string) => post<{ name: string }>('/api/portal/rename', { path, name }),
   remove: (path: string) => post<{ deleted: string }>('/api/portal/delete', { path }),
   downloadUrl: (path: string) => `/api/portal/download?path=${q(path)}`,
+  archiveUrl: (path: string) => `/api/portal/archive?path=${q(path)}`,
 
   /** Upload with progress (fetch can't report upload progress). */
   upload(dir: string, file: File, onProgress: (fraction: number) => void): Promise<{ name: string }> {

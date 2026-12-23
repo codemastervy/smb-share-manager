@@ -415,3 +415,36 @@ def test_dead_property_size_is_bounded(dav: Dav, monkeypatch: pytest.MonkeyPatch
 def test_xml_body_limit(dav: Dav) -> None:
     r = _proppatch(dav, b"z" * (dav.settings.max_body_bytes + 1))
     assert r.status == 413
+
+
+# --- another drive, and drives that ignore case ----------------------------------------------
+
+
+def test_move_to_another_drive_refuses_to_lose_links(
+    dav: Dav, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(provider, "FORCE_CROSS_DEVICE", True)
+    d = dav.vol / "Docs" / "album"
+    d.mkdir()
+    (d / "song").write_text("la")
+    (d / "link").symlink_to("song")
+    r = dav.req("MOVE", "/Docs/album", headers={"Destination": dest("/Docs/moved")})
+    assert r.status == 403
+    assert (d / "link").is_symlink() and (d / "song").exists()
+    assert not (dav.vol / "Docs" / "moved").exists()
+
+
+def test_other_spelling_of_a_folder_on_a_drive_that_ignores_case(dav: Dav) -> None:
+    d = dav.vol / "Docs" / "Album"
+    (d / "sub").mkdir(parents=True)
+    if not (dav.vol / "Docs" / "album").exists():
+        pytest.skip("this filesystem tells upper and lower case apart")
+    r = dav.req("COPY", "/Docs/Album", headers={"Destination": dest("/Docs/album/sub/again")})
+    assert r.status == 403
+    assert os.listdir(d / "sub") == []
+    # changing only the case of a name is an ordinary rename there
+    assert dav.req("MOVE", "/Docs/Album", headers={"Destination": dest("/Docs/ALBUM")}).status in (
+        201,
+        204,
+    )
+    assert "ALBUM" in docs(dav)

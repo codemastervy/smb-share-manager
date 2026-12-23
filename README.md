@@ -15,8 +15,9 @@ What it does:
 
 - admin login (one admin)
 - Files: browse the folders you mount, as drives; list or grid view, sort, search this
-  folder, new folder, rename, copy/cut/paste, delete, upload with progress, download.
-  Files are always downloaded, never opened in the page.
+  folder, new folder, rename, copy/cut/paste, delete, upload files or whole folders (also
+  by dropping them on the page), download files, folder size. A folder or a selection
+  downloads as one .zip. Files are always downloaded, never opened in the page.
 - right-click a folder and choose "Share via SMB": pick who gets read-only or read & write
   access
 - Shares: see every share and who can use it, edit, unshare (connected clients are
@@ -27,6 +28,7 @@ What it does:
   another Samba server
 - a warning when a folder is on exFAT/FAT/NTFS, where access is enforced by Samba at share
   level only
+- sign out every other browser from the sidebar
 - light and dark mode, works on a phone (long-press opens the menu)
 - optional, off by default: WebDAV access from outside (iOS Files, Finder, rclone) and a
   files portal in the browser behind Pangolin single sign-on, both limited to the shares
