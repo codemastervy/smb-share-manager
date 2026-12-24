@@ -50,7 +50,7 @@ from ssm.auth import peer_is_trusted
 from ssm.dav.acl import AclSnapshot, AclStore, DavShare
 from ssm.files import COPY_TEMP_PREFIX, FileOpError, FileOps
 from ssm.portal.settings import PortalSettings
-from ssm.web.security import SecurityMiddleware, download_headers
+from ssm.web.security import SecurityMiddleware, capped, download_headers
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -117,30 +117,8 @@ class PeerGate:
             await _plain(send, 403, "HTTPS required")
             return
         if path != "/api/portal/upload":
-            receive = self._capped(scope, receive)
+            receive = capped(scope, receive, self.settings.max_json_bytes)
         await self.app(scope, receive, send)
-
-    def _capped(self, scope: Scope, receive: Receive) -> Receive:
-        limit = self.settings.max_json_bytes
-        seen = 0
-
-        async def wrapped() -> Message:
-            nonlocal seen
-            msg = await receive()
-            if msg["type"] == "http.request":
-                seen += len(msg.get("body", b""))
-                if seen > limit:
-                    raise HTTPException(413, "request body too large")
-            return msg
-
-        for k, val in scope.get("headers", []):
-            if k == b"content-length" and val.isdigit() and int(val) > limit:
-
-                async def refuse() -> Message:
-                    raise HTTPException(413, "request body too large")
-
-                return refuse
-        return wrapped
 
 
 @dataclass(frozen=True)

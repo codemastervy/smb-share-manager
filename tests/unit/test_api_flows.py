@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.conftest import ORIGIN, Env, call, login
+from ssm.web.security import MAX_JSON_BYTES
+from tests.conftest import ORIGIN, Env, call, login, make_settings
 
 PW = "alice password 1"
 
@@ -427,3 +429,36 @@ def test_upload_size_limit(env: Env) -> None:
     )
     assert r.status_code == 413
     assert list(env.volume.iterdir()) == []
+
+
+# --- request bodies ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/api/auth/login", "/api/shares", "/api/files/delete"])
+def test_big_json_body_is_refused_before_it_is_read(env: Env, path: str) -> None:
+    """FastAPI reads a JSON body before it checks the session, so without a cap anyone on
+    the network could fill the memory."""
+    c = env.make_client()
+    sent = 0
+
+    def chunks() -> Iterator[bytes]:  # no Content-Length: the cap must count
+        nonlocal sent
+        for _ in range(64):
+            sent += 1024 * 1024
+            yield b"a" * (1024 * 1024)
+
+    headers = {"Origin": ORIGIN, "Content-Type": "application/json"}
+    assert c.post(path, content=chunks(), headers=headers).status_code == 413
+    r = c.post(path, content=b"a" * (MAX_JSON_BYTES + 1), headers=headers)
+    assert r.status_code == 413
+    assert "content-security-policy" in r.headers
+
+
+def test_uploads_are_not_held_to_the_json_limit(env: Env) -> None:
+    settings = make_settings(env.tmp, env.volume, max_upload_bytes=8 * 1024 * 1024)
+    c = env.make_client(settings)
+    csrf = login(c)
+    data = b"x" * (MAX_JSON_BYTES + 1)
+    r = call(c, "PUT", "/api/files/upload?path=/files&name=big.bin", csrf, content=data)
+    assert r.status_code == 201, r.text
+    assert (env.volume / "big.bin").stat().st_size == len(data)
