@@ -315,6 +315,15 @@ class Registry:
         with self._lock:
             self._db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
+    def count_sessions(self) -> int:
+        with self._lock:
+            return int(self._db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+
+    def delete_other_sessions(self, token_hash: str) -> int:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM sessions WHERE token_hash != ?", (token_hash,))
+            return int(cur.rowcount)
+
     def purge_sessions(self, cred_fp: str, idle_before: float, created_before: float) -> None:
         """Remove sessions for an old credential and sessions past either timeout."""
         with self._lock:

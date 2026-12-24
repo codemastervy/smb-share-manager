@@ -418,3 +418,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 
 .import-banner { margin: 14px 24px 0; }
+
+/* files dragged over the browser */
+.content.dropping { outline: 2px dashed var(--accent); outline-offset: -10px; }

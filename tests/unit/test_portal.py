@@ -548,3 +548,26 @@ def test_websocket_refused(p: Portal) -> None:
 def test_head_does_not_open_files(p: Portal) -> None:
     r = p.client.head("/api/portal/download?path=/Family/list.txt", headers=p.headers())
     assert r.status_code == 405
+
+
+def test_folder_as_zip(p: Portal) -> None:
+    import io
+    import zipfile
+
+    d = p.vol / "Family" / "Trip"
+    d.mkdir(parents=True)
+    (d / "a.txt").write_text("hello")
+    (d / "out").symlink_to("/etc/passwd")
+    r = p.get("/api/portal/archive?path=/Family/Trip")
+    assert r.status_code == 200
+    assert "Trip.zip" in r.headers["content-disposition"]
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        assert z.namelist() == ["Trip/", "Trip/a.txt"]
+    whole = p.get("/api/portal/archive?path=/Family")
+    with zipfile.ZipFile(io.BytesIO(whole.content)) as z:
+        assert "Family/Trip/a.txt" in z.namelist()
+    assert p.get("/api/portal/archive?path=/Family/Trip/a.txt").status_code == 400
+    assert p.get("/api/portal/archive?path=/Family/none").status_code == 404
+    assert p.get("/api/portal/archive?path=/Family/Trip", email=None).status_code == 401
+    stranger = p.get("/api/portal/archive?path=/Private")
+    assert stranger.status_code == 404

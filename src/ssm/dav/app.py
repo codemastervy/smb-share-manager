@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import ipaddress
+import os
 import time
 import traceback
 from collections.abc import Callable, Iterable, Iterator
@@ -48,6 +49,7 @@ from ssm.dav.provider import (
     split_path,
 )
 from ssm.dav.settings import DavSettings
+from ssm.files import _fold
 
 StartResponse = Callable[..., Any]
 
@@ -375,6 +377,22 @@ class DavGuard:
         probe["wsgidav.provider"] = self.provider
         return probe
 
+    @staticmethod
+    def _only_case(parts: list[str], dparts: list[str], snap: AclSnapshot) -> bool:
+        """Whether a MOVE only changes upper and lower case, on a drive that ignores it."""
+        if parts == dparts or [_fold(x) for x in parts] != [_fold(x) for x in dparts]:
+            return False
+        share = snap.served.get(parts[0].casefold())
+        if share is None or parts[1:-1] != dparts[1:-1]:
+            return False
+        folder = "/".join([share.path.rstrip("/"), *parts[1:-1]])
+        try:
+            return os.path.samestat(
+                os.lstat(f"{folder}/{parts[-1]}"), os.lstat(f"{folder}/{dparts[-1]}")
+            )
+        except OSError:
+            return False
+
     def _authorise(
         self,
         environ: dict[str, Any],
@@ -414,6 +432,14 @@ class DavGuard:
                 environ["HTTP_OVERWRITE"] = "F"  # stricter than RFC 4918's default
             elif ov not in ("T", "F"):
                 raise _Refuse(400)
+            if (
+                method == "MOVE"
+                and environ[DEST_EXISTED_KEY]
+                and self._only_case(parts, dparts, snap)
+            ):
+                # On exFAT the "existing" destination is the source under its new spelling.
+                # WsgiDAV would refuse; the provider checks it and never replaces a folder.
+                environ["HTTP_OVERWRITE"] = "T"
         elif method in WRITE_METHODS and access != "rw":
             raise _Refuse(403)
         if method == "PROPFIND":

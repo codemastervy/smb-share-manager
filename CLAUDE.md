@@ -95,7 +95,13 @@ Invariants: file operations (admin folder browser)
   openat(O_NOFOLLOW); symlinks are never followed; control characters are refused.
 - Nothing is ever overwritten (renameat2 RENAME_NOREPLACE or the locked fallback; uploads
   get "name (1).ext"). Shared folders, their parents and volume roots can't be moved or
-  deleted. Cross-filesystem moves delete the source only after the copy is complete.
+  deleted, in any spelling: exFAT and NTFS ignore case, so compare with files.covers, never
+  with startswith. Cross-filesystem moves refuse links and special files (they would be
+  lost) and delete only what was copied, after the copy is complete.
+- A .zip (ssm/archive.py) is a download like any other: same headers, links left out,
+  files that can't be read are named inside it.
+- Endpoints that touch the disk or the helper are plain def, so they run in worker threads.
+  Changes to shares and users take the config lock (one_at_a_time).
 
 
 Invariants: WebDAV service (internet-reachable)

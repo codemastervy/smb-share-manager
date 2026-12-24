@@ -24,6 +24,7 @@ export default function App() {
   const [theme, setTheme] = useState(
     () => localStorage.getItem('ssm-theme') ?? 'dark')
   const [info, setInfo] = useState<Info | null>(null)
+  const [others, setOthers] = useState(0)
   const location = useLocation()
 
   useEffect(() => {
@@ -58,6 +59,7 @@ export default function App() {
   useEffect(() => {
     if (auth !== 'in') return
     api.info().then(setInfo).catch(() => {})
+    api.otherSessions().then((r) => setOthers(r.others)).catch(() => {})
   }, [auth, location.pathname])
 
   if (auth === 'checking') {
@@ -100,6 +102,13 @@ export default function App() {
               <span className="nav-icon">{theme === 'dark' ? <Icon name="sun" /> : <Icon name="moon" />}</span>
               {theme === 'dark' ? 'Light mode' : 'Dark mode'}
             </button>
+            {others > 0 && (
+              <button className="nav-link" title="Ends every other signed-in browser"
+                      onClick={() => { void api.logoutOthers().then(() => setOthers(0)).catch(() => {}) }}>
+                <span className="nav-icon"><Icon name="logout" /></span>
+                Sign out {others} other{others === 1 ? '' : 's'}
+              </button>
+            )}
             <button className="nav-link" onClick={async () => {
               await api.logout().catch(() => {})
               setAuth('out')

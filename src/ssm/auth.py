@@ -19,6 +19,7 @@ from ssm.registry import Registry, SessionRow
 
 IDLE_TIMEOUT = 8 * 3600
 ABSOLUTE_TIMEOUT = 7 * 24 * 3600
+TOUCH_EVERY = 60  # last use is stored at most once a minute: each store is a disk sync
 
 
 def _load_or_create_secret(path: Path) -> bytes:
@@ -111,8 +112,16 @@ class SessionManager:
         ):
             self.registry.delete_session(th)
             return None
-        self.registry.touch_session(th, now)
+        if now - row.last_seen >= TOUCH_EVERY:
+            self.registry.touch_session(th, now)
         return row
+
+    def count(self) -> int:
+        self.purge()
+        return self.registry.count_sessions()
+
+    def revoke_others(self, row: SessionRow) -> int:
+        return self.registry.delete_other_sessions(row.token_hash)
 
     def revoke(self, token: str | None) -> None:
         if token:

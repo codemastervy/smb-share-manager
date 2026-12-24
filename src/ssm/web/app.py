@@ -7,16 +7,18 @@ and a same-origin Origin (or Referer). Responses never render user files.
 
 from __future__ import annotations
 
+import functools
 import hmac
 import os
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import quote, urlsplit
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
@@ -24,6 +26,7 @@ from pydantic import BaseModel, ConfigDict
 from ssm import audit, fsinfo, importer
 from ssm import validators as v
 from ssm.acl_export import AclExporter
+from ssm.archive import zip_stream
 from ssm.auth import AdminCredential, LoginThrottle, SessionManager, client_ip, peer_is_trusted
 from ssm.files import Entry, FileOpError, FileOps
 from ssm.helper_client import Helper, HelperClient, HelperError
@@ -31,11 +34,12 @@ from ssm.models import ShareSpec
 from ssm.registry import Registry, RegistryError, SessionRow
 from ssm.settings import ConfigError, Settings
 from ssm.vpath import VolumeMap, VPathError
-from ssm.web.security import DOWNLOAD_CSP, SecurityMiddleware
+from ssm.web.security import SecurityMiddleware, download_headers
 
 SESSION_COOKIE = "ssm_session"
 PRELOGIN_COOKIE = "ssm_pre"
 SHARES_CONF = "/data/samba/shares.conf"
+MAX_ARCHIVE_PATHS = 500
 
 
 # --- request bodies (unknown fields are rejected) --------------------------------------------
@@ -153,6 +157,19 @@ def create_app(
     helper_ = helper if helper is not None else HelperClient(settings.helper_socket)
     fileops = FileOps(volumes, protected=lambda: [s.path for s in registry.list_shares()])
     frontend = Path(settings.frontend_dir)
+
+    # Endpoints that touch the disk or the helper are plain functions, so FastAPI runs them
+    # in worker threads and a long copy never stops the page (or the health check) from
+    # answering. Changes to shares and users read, apply and then save: one at a time.
+    config_lock = threading.Lock()
+
+    def one_at_a_time(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def run(*args: Any, **kwargs: Any) -> Any:
+            with config_lock:
+                return fn(*args, **kwargs)
+
+        return run
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(SecurityMiddleware, allowed_hosts=settings.allowed_hosts)
@@ -337,6 +354,18 @@ def create_app(
         resp.delete_cookie(SESSION_COOKIE, path="/")
         return resp
 
+    @app.get("/api/auth/sessions")
+    async def session_count(s: SessionRow = Depends(require_read)) -> dict[str, int]:
+        return {"others": max(0, sessions.count() - 1)}
+
+    @app.post("/api/auth/logout-others")
+    async def logout_others(
+        request: Request, s: SessionRow = Depends(require_write)
+    ) -> dict[str, int]:
+        n = sessions.revoke_others(s)
+        audit.event("logout_others", peer=peer(request), sessions=n)
+        return {"signed_out": n}
+
     @app.get("/api/info")
     async def info(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
         return {
@@ -349,7 +378,7 @@ def create_app(
     # --- files --------------------------------------------------------------------------------
 
     @app.get("/api/files/volumes")
-    async def files_volumes(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
+    def files_volumes(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
         shared = [x.path for x in registry.list_shares()]
         out = []
         for vol in vmap.volumes:
@@ -398,7 +427,7 @@ def create_app(
         }
 
     @app.get("/api/files/list")
-    async def files_list(
+    def files_list(
         path: str, show_hidden: bool = False, s: SessionRow = Depends(require_read)
     ) -> dict[str, Any]:
         real = to_real(path)
@@ -410,7 +439,7 @@ def create_app(
         return listing(path, real, items, show_hidden)
 
     @app.get("/api/files/search")
-    async def files_search(
+    def files_search(
         path: str, q: str, show_hidden: bool = False, s: SessionRow = Depends(require_read)
     ) -> dict[str, Any]:
         real = to_real(path)
@@ -420,6 +449,35 @@ def create_app(
             raise bad(str(e)) from e
         return listing(path, real, items, show_hidden, truncated=truncated, query=q)
 
+    @app.get("/api/files/usage")
+    def files_usage(path: str, s: SessionRow = Depends(require_read)) -> dict[str, Any]:
+        try:
+            size, files, folders, partial = fileops.usage(to_real(path))
+        except FileOpError as e:
+            raise bad(str(e)) from e
+        return {"size": size, "files": files, "folders": folders, "partial": partial}
+
+    @app.get("/api/files/archive")
+    def files_archive(
+        path: Annotated[list[str], Query()], s: SessionRow = Depends(require_read)
+    ) -> Response:
+        """A folder, or several files and folders, as one .zip."""
+        if len(path) > MAX_ARCHIVE_PATHS:
+            raise bad(f"at most {MAX_ARCHIVE_PATHS} items at a time")
+        reals = [to_real(p) for p in path]
+        try:
+            for real in reals:
+                fileops.stat(real)
+        except FileOpError as e:
+            raise bad(str(e)) from e
+        name = os.path.basename(reals[0]) if len(reals) == 1 else "files"
+        audit.event("files_archived", paths=reals[:20], count=len(reals))
+        return StreamingResponse(
+            zip_stream(fileops, reals),
+            media_type="application/octet-stream",
+            headers=download_headers(name + ".zip"),
+        )
+
     def entry_for(real: str) -> dict[str, Any]:
         for e in fileops.list_dir(os.path.dirname(real)):
             if e.name == os.path.basename(real):
@@ -427,7 +485,7 @@ def create_app(
         raise bad("not found", 404)
 
     @app.post("/api/files/mkdir")
-    async def files_mkdir(body: MkdirBody, s: SessionRow = Depends(require_write)) -> Any:
+    def files_mkdir(body: MkdirBody, s: SessionRow = Depends(require_write)) -> Any:
         try:
             created = fileops.mkdir(to_real(body.parent), body.name)
         except FileOpError as e:
@@ -436,7 +494,7 @@ def create_app(
         return entry_for(created)
 
     @app.post("/api/files/rename")
-    async def files_rename(body: RenameBody, s: SessionRow = Depends(require_write)) -> Any:
+    def files_rename(body: RenameBody, s: SessionRow = Depends(require_write)) -> Any:
         real = to_real(body.path)
         try:
             new = fileops.rename(real, body.new_name)
@@ -462,15 +520,15 @@ def create_app(
         return {"copied" if op == "copy" else "moved": done, "failed": failed}
 
     @app.post("/api/files/copy")
-    async def files_copy(body: TransferBody, s: SessionRow = Depends(require_write)) -> Any:
+    def files_copy(body: TransferBody, s: SessionRow = Depends(require_write)) -> Any:
         return transfer(body, "copy")
 
     @app.post("/api/files/move")
-    async def files_move(body: TransferBody, s: SessionRow = Depends(require_write)) -> Any:
+    def files_move(body: TransferBody, s: SessionRow = Depends(require_write)) -> Any:
         return transfer(body, "move")
 
     @app.post("/api/files/delete")
-    async def files_delete(body: DeleteBody, s: SessionRow = Depends(require_write)) -> Any:
+    def files_delete(body: DeleteBody, s: SessionRow = Depends(require_write)) -> Any:
         deleted: list[str] = []
         failed: list[dict[str, str]] = []
         for p in body.paths:
@@ -511,7 +569,7 @@ def create_app(
         )
 
     @app.get("/api/files/download")
-    async def files_download(path: str, s: SessionRow = Depends(require_read)) -> Response:
+    def files_download(path: str, s: SessionRow = Depends(require_read)) -> Response:
         # There is deliberately no inline mode: files are always downloaded, never rendered.
         real = to_real(path)
         try:
@@ -526,16 +584,7 @@ def create_app(
                 while chunk := f.read(1024 * 1024):
                     yield chunk
 
-        ascii_name = "".join(
-            c if (c.isascii() and c.isalnum()) or c in "._- " else "_" for c in fname
-        )
-        headers = {
-            "Content-Disposition": f'attachment; filename="{ascii_name}"; '
-            f"filename*=UTF-8''{quote(fname, safe='')}",
-            "Content-Length": str(size),
-            "Content-Security-Policy": DOWNLOAD_CSP,
-            "X-Content-Type-Options": "nosniff",
-        }
+        headers = {**download_headers(fname), "Content-Length": str(size)}
         return StreamingResponse(stream(), media_type="application/octet-stream", headers=headers)
 
     # --- shares -------------------------------------------------------------------------------
@@ -572,7 +621,7 @@ def create_app(
         }
 
     @app.get("/api/shares")
-    async def shares_list(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
+    def shares_list(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
         created = registry.share_created()
         status = samba_status()
         status.pop("config_text", None)
@@ -582,11 +631,12 @@ def create_app(
         }
 
     @app.get("/api/shares/config")
-    async def shares_config(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
+    def shares_config(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
         return {"path": SHARES_CONF, "content": samba_status()["config_text"]}
 
     @app.post("/api/shares", status_code=201)
-    async def share_create(body: ShareCreate, s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def share_create(body: ShareCreate, s: SessionRow = Depends(require_write)) -> Any:
         spec = validated_share(
             ShareSpec(
                 name=body.name,
@@ -612,13 +662,15 @@ def create_app(
         return share_json(spec, registry.share_created())
 
     @app.post("/api/shares/reapply")
-    async def shares_reapply(s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def shares_reapply(s: SessionRow = Depends(require_write)) -> Any:
         apply(registry.list_shares())
         audit.event("config_reapplied")
         return {"ok": True}
 
     @app.patch("/api/shares/{share_id}")
-    async def share_update(
+    @one_at_a_time
+    def share_update(
         share_id: str, body: ShareUpdate, s: SessionRow = Depends(require_write)
     ) -> Any:
         old = get_share(share_id)
@@ -650,7 +702,8 @@ def create_app(
         return share_json(spec, registry.share_created())
 
     @app.delete("/api/shares/{share_id}")
-    async def share_delete(share_id: str, s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def share_delete(share_id: str, s: SessionRow = Depends(require_write)) -> Any:
         old = get_share(share_id)
         apply([x for x in registry.list_shares() if x.name != old.name])
         registry.delete_share(old.name)
@@ -658,7 +711,7 @@ def create_app(
         return {"removed": old.name, "path": to_virtual(old.path)}
 
     @app.get("/api/shares/{share_id}/permissions")
-    async def share_perm_plan(share_id: str, s: SessionRow = Depends(require_read)) -> Any:
+    def share_perm_plan(share_id: str, s: SessionRow = Depends(require_read)) -> Any:
         share = get_share(share_id)
         try:
             return helper_.perm_plan(share.path)
@@ -666,7 +719,8 @@ def create_app(
             raise bad(str(e), 502) from e
 
     @app.post("/api/shares/{share_id}/permissions")
-    async def share_perm_apply(
+    @one_at_a_time
+    def share_perm_apply(
         share_id: str, body: PermApply, s: SessionRow = Depends(require_write)
     ) -> Any:
         share = get_share(share_id)
@@ -682,7 +736,7 @@ def create_app(
     # --- users --------------------------------------------------------------------------------
 
     @app.get("/api/users")
-    async def users_list(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
+    def users_list(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
         shares = registry.list_shares()
         out = []
         flags = registry.user_flags()
@@ -729,7 +783,8 @@ def create_app(
         audit.event("user_email", user=username, linked=bool(email))
 
     @app.post("/api/users", status_code=201)
-    async def user_create(body: UserCreate, s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def user_create(body: UserCreate, s: SessionRow = Depends(require_write)) -> Any:
         try:
             name = v.validate_username(body.username)
             pw = v.validate_password(body.password)
@@ -762,23 +817,27 @@ def create_app(
         }
 
     @app.patch("/api/users/{username}")
-    async def user_update(
-        username: str, body: UserUpdate, s: SessionRow = Depends(require_write)
-    ) -> Any:
+    @one_at_a_time
+    def user_update(username: str, body: UserUpdate, s: SessionRow = Depends(require_write)) -> Any:
         if not registry.has_user(username):
             raise bad("no such user", 404)
-        if body.display_name is not None:
-            registry.set_display_name(username, check_display(body.display_name))
-        if body.email is not None:
-            save_email(username, check_email(body.email))
-        if body.remote_access is not None:
-            registry.set_remote_access(username, body.remote_access)
-            audit.event("user_remote_access", user=username, enabled=body.remote_access)
+        # Check everything first, so a bad password doesn't leave half the change behind.
+        display = None if body.display_name is None else check_display(body.display_name)
+        email = None if body.email is None else check_email(body.email)
+        pw = ""
         if body.password:
             try:
                 pw = v.validate_password(body.password)
             except v.ValidationError as e:
                 raise bad(str(e)) from e
+        if email is not None:
+            save_email(username, email)
+        if display is not None:
+            registry.set_display_name(username, display)
+        if body.remote_access is not None:
+            registry.set_remote_access(username, body.remote_access)
+            audit.event("user_remote_access", user=username, enabled=body.remote_access)
+        if pw:
             # Invalidate cached WebDAV credentials before the password changes, so a
             # failure below can only force an extra check, never keep the old password.
             registry.bump_cred(username)
@@ -791,7 +850,8 @@ def create_app(
         return {"username": username}
 
     @app.delete("/api/users/{username}")
-    async def user_delete(username: str, s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def user_delete(username: str, s: SessionRow = Depends(require_write)) -> Any:
         if not registry.has_user(username):
             raise bad("no such user", 404)
         orphaned = registry.shares_only_reachable_by(username)
@@ -860,7 +920,7 @@ def create_app(
         }
 
     @app.get("/api/import")
-    async def import_page(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
+    def import_page(s: SessionRow = Depends(require_read)) -> dict[str, Any]:
         if not import_mounted():
             return {"mounted": False, "users": [], "shares": [], "users_error": ""}
         scan = import_scan()
@@ -874,7 +934,8 @@ def create_app(
         }
 
     @app.post("/api/import/user")
-    async def import_user(body: ImportUserBody, s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def import_user(body: ImportUserBody, s: SessionRow = Depends(require_write)) -> Any:
         try:
             name = v.validate_username(body.username)
         except v.ValidationError as e:
@@ -892,7 +953,8 @@ def create_app(
         return {"imported": name}
 
     @app.post("/api/import/share")
-    async def import_share(body: ImportShareBody, s: SessionRow = Depends(require_write)) -> Any:
+    @one_at_a_time
+    def import_share(body: ImportShareBody, s: SessionRow = Depends(require_write)) -> Any:
         sections = import_scan().get("sections")
         found = {x.name: x for x in importer.shares_from_sections(sections, volumes)}.get(body.name)
         if found is None:

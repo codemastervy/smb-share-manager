@@ -132,6 +132,8 @@ export const api = {
     return r
   },
   logout: () => post<{ authenticated: boolean }>('/api/auth/logout'),
+  otherSessions: () => get<{ others: number }>('/api/auth/sessions'),
+  logoutOthers: () => post<{ signed_out: number }>('/api/auth/logout-others'),
   info: () => get<Info>('/api/info'),
 
   volumes: () => get<{ volumes: Volume[] }>('/api/files/volumes'),
@@ -149,6 +151,11 @@ export const api = {
     post<{ deleted: string[]; failed: Array<{ path: string; error: string }> }>('/api/files/delete', { paths }),
   /** Always a download (Content-Disposition: attachment); files are never shown in the page. */
   downloadUrl: (path: string) => `/api/files/download?path=${q(path)}`,
+
+  usage: (path: string) =>
+    get<{ size: number; files: number; folders: number; partial: boolean }>(`/api/files/usage?path=${q(path)}`),
+  /** Folders or a whole selection as one .zip. */
+  archiveUrl: (paths: string[]) => `/api/files/archive?${paths.map((p) => `path=${q(p)}`).join('&')}`,
 
   shares: () => get<{ shares: Share[]; status: SambaStatus }>('/api/shares'),
   createShare: (body: {

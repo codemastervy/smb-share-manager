@@ -4,6 +4,7 @@ import { Icon } from '../components/Icon'
 import { Modal } from '../components/Modal'
 import { ToastHost, useToast } from '../components/Toast'
 import { bytes, fileDate, iconFor } from '../lib/format'
+import { fromDrop, fromInput, makeFolders, Pending } from '../lib/upload'
 import { Listing, Me, PortalEntry, PortalError, portal } from './api'
 
 /** Where we are: '' is the list of shares, otherwise '/Share/sub/folder'. Kept in ?p= so
@@ -78,6 +79,8 @@ function Browser({ me }: { me: Me }) {
   const [uploads, setUploads] = useState<Upload[]>([])
   const [dragging, setDragging] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
+  const folderInput = useRef<HTMLInputElement>(null)
+  const latest = useRef(0)  // only the newest listing may fill the page
   const toast = useToast()
 
   const go = useCallback((next: string) => {
@@ -93,26 +96,33 @@ function Browser({ me }: { me: Me }) {
   }, [])
 
   const load = useCallback(async () => {
-    if (!path) { setListing(null); setError(null); return }
+    const mine = ++latest.current
+    if (!path) { setListing(null); setError(null); setLoading(false); return }
     setLoading(true)
     try {
-      setListing(await portal.list(path)); setError(null)
+      const result = await portal.list(path)
+      if (mine === latest.current) { setListing(result); setError(null) }
     } catch (e) {
+      if (mine !== latest.current) return
       setListing(null)
       setError(e instanceof PortalError && e.status === 404
         ? 'This folder does not exist or is not shared with you.'
         : e instanceof Error ? e.message : 'Could not open this folder')
-    } finally { setLoading(false) }
+    } finally { if (mine === latest.current) setLoading(false) }
   }, [path])
 
   useEffect(() => { void load() }, [load])
 
   const canWrite = listing?.access === 'rw'
 
-  async function uploadFiles(files: FileList | File[]) {
-    if (!listing || !canWrite) return
+  async function uploadFiles(items: Pending[]) {
+    if (!listing || !canWrite || !items.length) return
     const dir = listing.path
-    for (const file of Array.from(files)) {
+    try { await makeFolders(dir, items, portal.mkdir) } catch (e) {
+      toast(e instanceof Error ? e.message : 'Could not create the folders', 'error')
+      return
+    }
+    for (const { file, folder } of items) {
       const id = Date.now() + Math.random()
       if (file.size > me.max_upload_bytes) {
         setUploads((u) => [...u, { id, name: file.name, progress: 0, error: `larger than ${bytes(me.max_upload_bytes)}` }])
@@ -120,7 +130,7 @@ function Browser({ me }: { me: Me }) {
       }
       setUploads((u) => [...u, { id, name: file.name, progress: 0 }])
       try {
-        const res = await portal.upload(dir, file, (f) =>
+        const res = await portal.upload(folder ? `${dir}/${folder}` : dir, file, (f) =>
           setUploads((u) => u.map((x) => (x.id === id ? { ...x, progress: f } : x))))
         setUploads((u) => u.filter((x) => x.id !== id))
         toast(res.name === file.name ? `Uploaded ${file.name}` : `Uploaded as ${res.name}`, 'ok')
@@ -134,7 +144,7 @@ function Browser({ me }: { me: Me }) {
 
   function onDrop(e: DragEvent) {
     e.preventDefault(); setDragging(false)
-    if (e.dataTransfer.files.length) void uploadFiles(e.dataTransfer.files)
+    void fromDrop(e.dataTransfer).then(uploadFiles)
   }
 
   function open(entry: PortalEntry) {
@@ -148,6 +158,10 @@ function Browser({ me }: { me: Me }) {
     const items: MenuItem[] = [
       { label: entry.is_dir ? 'Open' : 'Download', icon: entry.is_dir ? 'folder' : 'download', onSelect: () => open(entry) },
     ]
+    if (entry.is_dir && listing) {
+      const target = `${listing.path}/${entry.name}`
+      items.push({ label: 'Download as .zip', icon: 'download', onSelect: () => { window.location.href = portal.archiveUrl(target) } })
+    }
     if (canWrite) {
       items.push(
         { label: 'Rename…', icon: 'pencil', onSelect: () => setDialog({ kind: 'rename', entry }) },
@@ -211,17 +225,24 @@ function Browser({ me }: { me: Me }) {
         </div>
         <span className="spacer" style={{ flex: 1 }} />
         {listing && !canWrite && <span className="badge">read only</span>}
+        {listing && listing.entries.length > 0 && (
+          <a className="btn sm ghost icon" href={portal.archiveUrl(path)} title="Download this folder as .zip"
+             aria-label="Download this folder as .zip"><Icon name="download" /></a>
+        )}
         <button className="btn sm ghost icon" onClick={() => void load()} title="Refresh" aria-label="Refresh">
           <Icon name="refresh" />
         </button>
         {canWrite && (
           <>
             <button className="btn sm" onClick={() => setDialog({ kind: 'mkdir' })}>New folder</button>
+            <button className="btn sm" onClick={() => folderInput.current?.click()}>Upload folder</button>
             <button className="btn sm primary" onClick={() => fileInput.current?.click()}>
               <Icon name="upload" size={15} /> Upload
             </button>
             <input ref={fileInput} type="file" multiple hidden
-                   onChange={(e) => { if (e.target.files) void uploadFiles(e.target.files); e.target.value = '' }} />
+                   onChange={(e) => { if (e.target.files) void uploadFiles(fromInput(e.target.files)); e.target.value = '' }} />
+            <input ref={folderInput} type="file" multiple hidden {...{ webkitdirectory: '' }}
+                   onChange={(e) => { if (e.target.files) void uploadFiles(fromInput(e.target.files)); e.target.value = '' }} />
           </>
         )}
       </div>
