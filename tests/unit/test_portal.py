@@ -17,8 +17,8 @@ from ssm.dav.acl import AclStore
 from ssm.portal.app import build_asgi
 from ssm.portal.main import portal_checks
 from ssm.portal.settings import PortalSettings, load_portal_settings
-from ssm.web.security import MAX_JSON_BYTES
 from ssm.settings import ConfigError
+from ssm.web.security import MAX_JSON_BYTES
 
 HOST = "files.example.org"
 ORIGIN = f"https://{HOST}"
