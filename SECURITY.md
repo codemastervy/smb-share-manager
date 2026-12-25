@@ -57,6 +57,8 @@ Browser to web app:
 - Logins are throttled with exponential backoff (up to 15 minutes), keyed on the TCP peer
   address. X-Forwarded-For counts only from TRUSTED_PROXIES (default none). The throttle's
   memory is bounded.
+- Request bodies other than uploads are capped at 4 MiB before they are read, so nobody can
+  fill the memory without signing in.
 - Only /login, /healthz (status, version, build date) and /static are reachable without
   logging in. There are no API docs.
 - A strict Content-Security-Policy: default-src 'self', no inline scripts or styles,

@@ -172,7 +172,9 @@ def create_app(
         return run
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(SecurityMiddleware, allowed_hosts=settings.allowed_hosts)
+    app.add_middleware(
+        SecurityMiddleware, allowed_hosts=settings.allowed_hosts, upload_path="/api/files/upload"
+    )
     app.state.registry = registry
     app.state.helper = helper_
 

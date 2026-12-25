@@ -59,6 +59,8 @@ Invariants: admin web app
   state change; Host allow-list (DNS rebinding); strict CSP, no inline scripts or styles.
 - Login throttle with exponential backoff and bounded memory. X-Forwarded-* honoured only
   from TRUSTED_PROXIES (default none).
+- Every request body except the streamed upload is capped (MAX_JSON_BYTES) before FastAPI
+  reads it, which happens before the session check.
 - User files are never rendered: attachment, application/octet-stream, nosniff,
   CSP default-src 'none' + sandbox.
 - The admin UI is never reachable through the WebDAV port or hostname.

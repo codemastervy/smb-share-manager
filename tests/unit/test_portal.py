@@ -18,6 +18,7 @@ from ssm.portal.app import build_asgi
 from ssm.portal.main import portal_checks
 from ssm.portal.settings import PortalSettings, load_portal_settings
 from ssm.settings import ConfigError
+from ssm.web.security import MAX_JSON_BYTES
 
 HOST = "files.example.org"
 ORIGIN = f"https://{HOST}"
@@ -78,10 +79,9 @@ class Portal:
             trusted_proxies=["172.16.0.0/12"],
             proxy_secret=SECRET,
             header_verified=verified,
-            max_upload_bytes=1024,
             bridge_dir=str(self.bridge),
             frontend_dir=str(tmp / "frontend"),
-            **over,
+            **{"max_upload_bytes": 1024, **over},
         )
         self.store = AclStore(
             str(self.bridge / "acl.json"),
@@ -399,6 +399,13 @@ def test_upload_never_overwrites(p: Portal) -> None:
 def test_upload_limit(p: Portal) -> None:
     assert p.upload("/Family", "big.bin", b"x" * 1025).status_code == 413
     assert sorted(x.name for x in (p.vol / "Family").iterdir()) == ["Photos", "list.txt"]
+
+
+def test_upload_is_not_held_to_the_admin_json_limit(tmp_path: Path) -> None:
+    p = Portal(tmp_path, max_upload_bytes=8 * 1024 * 1024)
+    data = b"x" * (MAX_JSON_BYTES + 1)
+    assert p.upload("/Family", "big.bin", data).status_code == 201
+    assert (p.vol / "Family" / "big.bin").stat().st_size == len(data)
 
 
 def test_upload_bad_name(p: Portal) -> None:

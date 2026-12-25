@@ -7,6 +7,8 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 from urllib.parse import quote
 
+from fastapi import HTTPException
+
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
@@ -18,6 +20,7 @@ CSP = (
     "connect-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; "
     "frame-ancestors 'none'"
 )
+MAX_JSON_BYTES = 4 * 1024 * 1024  # the same as the helper's message limit
 DOWNLOAD_CSP = "default-src 'none'; sandbox; frame-ancestors 'none'"
 
 SECURITY_HEADERS: list[tuple[bytes, bytes]] = [
@@ -67,9 +70,39 @@ def host_allowed(host_header: str, allowed: list[str]) -> bool:
     return h == "localhost" or h in allowed
 
 
+def capped(scope: Scope, receive: Receive, limit: int) -> Receive:
+    """A receive that answers 413 instead of handing the app a body over the limit.
+
+    FastAPI reads a JSON body into memory before it checks the session."""
+    seen = 0
+
+    async def wrapped() -> Message:
+        nonlocal seen
+        msg = await receive()
+        if msg["type"] == "http.request":
+            seen += len(msg.get("body", b""))
+            if seen > limit:
+                raise HTTPException(413, "request body too large")
+        return msg
+
+    for k, val in scope.get("headers", []):
+        if k == b"content-length" and val.isdigit() and int(val) > limit:
+
+            async def refuse() -> Message:
+                raise HTTPException(413, "request body too large")
+
+            return refuse
+    return wrapped
+
+
 class SecurityMiddleware:
-    def __init__(self, app: ASGIApp, allowed_hosts: list[str]) -> None:
+    def __init__(
+        self, app: ASGIApp, allowed_hosts: list[str], upload_path: str | None = None
+    ) -> None:
+        """With ``upload_path``, every body except that one's is capped at MAX_JSON_BYTES
+        (the upload is streamed, with its own limit)."""
         self.app = app
+        self.upload_path = upload_path
         self.allowed_hosts = [h.lower() for h in allowed_hosts]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -108,4 +141,6 @@ class SecurityMiddleware:
             )
             await send({"type": "http.response.body", "body": body})
             return
+        if self.upload_path is not None and scope.get("path") != self.upload_path:
+            receive = capped(scope, receive, MAX_JSON_BYTES)
         await self.app(scope, receive, send_with_headers)
