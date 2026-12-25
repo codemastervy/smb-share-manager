@@ -271,6 +271,8 @@ admin_login() {
   local url pw pre esc
   url="$(admin_url)"
   ADMIN_JAR="$(mktemp)"
+  # It holds a signed-in cookie: remove it however the script ends.
+  trap 'rm -f "$ADMIN_JAR"' EXIT
   pw="$(env_get ADMIN_PASSWORD)"
   if [[ -z "$pw" ]]; then
     [[ "${RA_YES:-}" == 1 ]] && die "ADMIN_PASSWORD is not in .env"
