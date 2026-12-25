@@ -16,6 +16,7 @@ from ssm import audit
 from ssm.dav.acl import AclStore, system_mountpoints
 from ssm.dav.main import StartupError, proc_status, startup_checks, wait_for_snapshot
 from ssm.portal.app import build_asgi
+from ssm.portal.http import DeadlineH11Protocol
 from ssm.portal.settings import PortalSettings, load_portal_settings
 from ssm.settings import ConfigError
 
@@ -69,6 +70,7 @@ def main() -> None:
         build_asgi(settings, store),
         host="0.0.0.0",  # noqa: S104  # nosec B104 - inside the container; see PORTAL_BIND_ADDR
         port=PORT,
+        http=DeadlineH11Protocol,
         proxy_headers=False,  # the identity and client headers are judged by the app
         server_header=False,
         date_header=False,
