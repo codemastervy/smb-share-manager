@@ -20,6 +20,7 @@ from cheroot import wsgi
 from ssm import audit
 from ssm.dav.acl import AclStore, is_volume_root, system_mountpoints
 from ssm.dav.app import build_app
+from ssm.dav.http import DeadlineConnection
 from ssm.dav.settings import load_dav_settings
 from ssm.helper_client import VerifyClient
 from ssm.settings import ConfigError
@@ -129,6 +130,7 @@ def main() -> None:
         server_name="WebDAV",
         shutdown_timeout=5,
     )
+    server.ConnectionClass = DeadlineConnection
     server.max_request_header_size = MAX_HEADER_BYTES
     # Body size is enforced by the guard (Content-Length up front, then a byte count while
     # streaming), which answers 413. cheroot's own limit raises a bare IOError on chunked
